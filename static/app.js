@@ -3020,51 +3020,78 @@ function highlightSearchTermsInContainer(container, query) {
     const escapedTokens = tokens.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     const regex = new RegExp(`(${escapedQuery}|${escapedTokens.join('|')})`, 'gi');
 
+    // Collect the text nodes in document order, skipping script/style,
+    // already-highlighted marks and paragraph numbers.
+    // NOTE: the rendered Pāḷi text is fragmented by protectPaliWords, which
+    // wraps every word in <span class="pali-word">, inserts <wbr> inside long
+    // words and wraps conjuncts in <span class="no-split">. A query therefore
+    // almost never sits inside a single text node (e.g. "ဗုဒ္ဓ" is split into
+    // "ဗု" + <span class="no-split">ဒ္ဓ</span>), so per-node matching finds
+    // nothing. Match against the concatenated text instead, then wrap the
+    // matching range with a Range so the highlight spans the element
+    // boundaries without disturbing the line-break protection.
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
-    const textNodes = [];
+    const nodes = [];
     let node;
     while ((node = walker.nextNode())) {
-        if (node.parentElement && (
-            node.parentElement.tagName === 'SCRIPT' || 
-            node.parentElement.tagName === 'STYLE' || 
-            node.parentElement.classList.contains('search-match-highlight') ||
-            node.parentElement.classList.contains('paranum')
-        )) {
-            continue;
-        }
-        // /g/ regex keeps lastIndex state between .test() calls: reset before
-        // each test so a previous match never causes this node to be skipped.
-        regex.lastIndex = 0;
-        if (regex.test(node.nodeValue)) {
-            textNodes.push(node);
-        }
+        const parent = node.parentElement;
+        if (parent && (
+            parent.tagName === 'SCRIPT' ||
+            parent.tagName === 'STYLE' ||
+            parent.classList.contains('search-match-highlight') ||
+            parent.classList.contains('paranum')
+        )) continue;
+        if (node.nodeValue) nodes.push(node);
+    }
+    if (nodes.length === 0) return 0;
+
+    let combined = '';
+    const starts = [];
+    for (const n of nodes) {
+        starts.push(combined.length);
+        combined += n.nodeValue;
     }
 
-    let matchCount = 0;
-    for (const textNode of textNodes) {
-        const parent = textNode.parentNode;
-        if (!parent) continue;
-        const text = textNode.nodeValue;
-        regex.lastIndex = 0;
+    const matches = [];
+    let m;
+    regex.lastIndex = 0;
+    while ((m = regex.exec(combined)) !== null) {
+        if (m[0].length === 0) { regex.lastIndex++; continue; }
+        matches.push([m.index, m.index + m[0].length]);
+    }
+    if (matches.length === 0) return 0;
 
-        const fragment = document.createDocumentFragment();
-        let lastIdx = 0;
-        let match;
-        while ((match = regex.exec(text)) !== null) {
-            if (match.index > lastIdx) {
-                fragment.appendChild(document.createTextNode(text.substring(lastIdx, match.index)));
-            }
+    function locate(offset) {
+        for (let i = nodes.length - 1; i >= 0; i--) {
+            if (offset >= starts[i]) return { node: nodes[i], offset: offset - starts[i] };
+        }
+        return { node: nodes[0], offset: 0 };
+    }
+
+    // Wrap the last match first: earlier matches' nodes/offsets stay valid.
+    let matchCount = 0;
+    for (let i = matches.length - 1; i >= 0; i--) {
+        const s = matches[i][0], e = matches[i][1];
+        const a = locate(s);
+        const b = locate(e - 1);
+        // Never split a block boundary (paragraph, list item, heading...):
+        // a match spanning two paragraphs would break the DOM structure.
+        const blockA = a.node.parentElement ? a.node.parentElement.closest('p,div,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,section') : null;
+        const blockB = b.node.parentElement ? b.node.parentElement.closest('p,div,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,section') : null;
+        if (blockA !== blockB) continue;
+        try {
+            const range = document.createRange();
+            range.setStart(a.node, a.offset);
+            range.setEnd(b.node, b.offset + 1);
+            const frag = range.extractContents();
             const mark = document.createElement('mark');
             mark.className = 'search-match-highlight';
-            mark.textContent = match[0];
-            fragment.appendChild(mark);
+            mark.appendChild(frag);
+            range.insertNode(mark);
             matchCount++;
-            lastIdx = regex.lastIndex;
+        } catch (err) {
+            console.warn('highlight wrap err:', err);
         }
-        if (lastIdx < text.length) {
-            fragment.appendChild(document.createTextNode(text.substring(lastIdx)));
-        }
-        parent.replaceChild(fragment, textNode);
     }
     return matchCount;
 }
@@ -3073,12 +3100,15 @@ function clearSearchHighlights(container) {
     if (!container) return;
     const marks = container.querySelectorAll('mark.search-match-highlight');
     marks.forEach(mark => {
-        const text = mark.textContent;
         const parent = mark.parentNode;
-        if (parent) {
-            parent.replaceChild(document.createTextNode(text), mark);
-            parent.normalize();
+        if (!parent) return;
+        // Unwrap the mark, keeping any nested spans/<wbr> intact (they carry
+        // the line-break protection from protectPaliWords).
+        while (mark.firstChild) {
+            parent.insertBefore(mark.firstChild, mark);
         }
+        parent.removeChild(mark);
+        parent.normalize();
     });
 }
 
